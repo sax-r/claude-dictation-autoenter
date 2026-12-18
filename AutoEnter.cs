@@ -245,11 +245,13 @@ class AutoEnter : Form
         {
             if (vk == VK_RCONTROL)
             {
-                if (down && rctrlSince == 0) { rctrlSince = Now(); rctrlAlone = true; armedUntil = 0; generation++; baseline = null; if (enabled) ReadBaseline(); }
+                if (down && rctrlSince == 0) { rctrlSince = Now(); rctrlAlone = !OtherModifierDown(); armedUntil = 0; generation++; baseline = null; if (enabled) ReadBaseline(); }
                 else if (up && rctrlSince != 0)
                 {
                     long held = Now() - rctrlSince;
                     rctrlSince = 0;
+                    // Ctrl+Shift (or Alt/Win) dictation = a different mode: insert only, no Enter
+                    if (OtherModifierDown()) rctrlAlone = false;
                     if (enabled && rctrlAlone && held >= MIN_HOLD)
                     {
                         armedUntil = Now() + ARM_WINDOW;
@@ -284,6 +286,13 @@ class AutoEnter : Form
             Log("paste detected -> Enter in " + AFTER_PASTE + " ms");
             enterTimer.Stop(); enterTimer.Start();
         }
+    }
+
+    static bool OtherModifierDown()
+    {
+        foreach (int vk in new[] { 0x10, 0xA0, 0xA1, 0x12, 0xA4, 0xA5, 0x5B, 0x5C, VK_LCONTROL }) // Shift, Alt, Win, Left Ctrl
+            if ((GetAsyncKeyState(vk) & 0x8000) != 0) return true;
+        return false;
     }
 
     static bool CtrlDown()

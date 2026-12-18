@@ -17,6 +17,7 @@ Honestly, Claude's dictation is accurate enough that you usually don't need to c
 ## How it works
 
 - It only reacts when you hold **Right Ctrl on its own** for at least 0.3 s and release it. Right Ctrl shortcuts and normal Ctrl+V pastes are ignored.
+- **Ctrl+Shift dictation = no Enter.** If Shift (or Alt, Win, Left Ctrl) is held together with Right Ctrl, the text is only inserted, so you can review or edit it before sending.
 - After the release it watches the focused text field (via Windows UI Automation) for up to 6 s. When the text changes and stays stable for 250 ms, it presses Enter. If the field still contains the text afterwards, it retries up to 4 times.
 - It works wherever Claude's dictation inserts text: the Claude app, a browser and so on. **Careful:** in chat apps where Enter sends (LinkedIn, Slack…), that message gets sent too.
 
