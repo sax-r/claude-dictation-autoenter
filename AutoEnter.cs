@@ -1,7 +1,7 @@
-// AutoEnter: po dyktowaniu prawym Ctrl (Claude Code beta) i wklejeniu tekstu od razu wciska Enter.
-// Logika: prawy Ctrl trzymany sam >= MIN_HOLD ms -> po puszczeniu "uzbrojenie" na OKNO ms.
-// Gdy w tym czasie tekst pola z fokusem się zmieni (odczyt przez UI Automation) i ustabilizuje -> Enter.
-// Zapasowo: gdy przyjdzie sztuczne (wstrzyknięte) Ctrl+V -> po PO_WKLEJENIU ms wysyłamy Enter. Raz.
+// AutoEnter: after Claude's push-to-talk dictation (hold Right Ctrl) inserts the text, press Enter automatically.
+// Logic: Right Ctrl held alone >= MIN_HOLD ms -> on release we are "armed" for ARM_WINDOW ms.
+// While armed, if the focused field's text changes (read via UI Automation) and stays stable -> Enter.
+// Fallback: if an injected Ctrl+V arrives while armed -> Enter after AFTER_PASTE ms. Once.
 using System;
 using System.Diagnostics;
 using System.Drawing;
@@ -11,16 +11,16 @@ using System.Windows.Forms;
 
 class AutoEnter : Form
 {
-    const int MIN_HOLD = 300;      // ms trzymania prawego Ctrl, żeby uznać to za dyktowanie
-    const int OKNO = 6000;         // ms po puszczeniu, w których czekamy na wklejenie
-    const int PO_WKLEJENIU = 120;  // ms od wklejenia do Entera
+    const int MIN_HOLD = 300;      // ms Right Ctrl must be held to count as dictation
+    const int ARM_WINDOW = 6000;   // ms after release during which we wait for the text
+    const int AFTER_PASTE = 120;   // ms from a detected Ctrl+V paste to Enter
 
     const int WH_KEYBOARD_LL = 13;
     const int WM_KEYDOWN = 0x100, WM_KEYUP = 0x101, WM_SYSKEYDOWN = 0x104, WM_SYSKEYUP = 0x105;
     const int WM_CLIPBOARDUPDATE = 0x031D;
     const uint LLKHF_INJECTED = 0x10;
-    const int VK_RCONTROL = 0xA3, VK_LCONTROL = 0xA2, VK_CONTROL = 0x11, VK_V = 0x56, VK_RETURN = 0x0D, VK_ESCAPE = 0x1B;
-    static readonly IntPtr MOJ_ZNACZNIK = (IntPtr)0x4155544F; // "AUTO" w dwExtraInfo, żeby ignorować własne klawisze
+    const int VK_RCONTROL = 0xA3, VK_LCONTROL = 0xA2, VK_CONTROL = 0x11, VK_V = 0x56, VK_RETURN = 0x0D;
+    static readonly IntPtr OUR_MARKER = (IntPtr)0x4155544F; // "AUTO" in dwExtraInfo, so we ignore our own keystrokes
 
     [StructLayout(LayoutKind.Sequential)]
     struct KBDLLHOOKSTRUCT { public uint vkCode, scanCode, flags, time; public IntPtr dwExtraInfo; }
@@ -28,8 +28,8 @@ class AutoEnter : Form
     struct KEYBDINPUT { public ushort wVk, wScan; public uint dwFlags, time; public IntPtr dwExtraInfo; }
     [StructLayout(LayoutKind.Sequential)]
     struct MOUSEINPUT { public int dx, dy; public uint mouseData, dwFlags, time; public IntPtr dwExtraInfo; }
-    // UWAGA: unia musi zawierać MOUSEINPUT (największy człon), inaczej rozmiar INPUT na x64 wychodzi 32 zamiast 40
-    // i SendInput zwraca 0 (błąd 87) – nic nie wysyła. To był powód, że Enter "nie działał".
+    // NOTE: the union must include MOUSEINPUT (its largest member), otherwise sizeof(INPUT) on x64 is 32 instead of 40
+    // and SendInput silently returns 0 (error 87) without sending anything.
     [StructLayout(LayoutKind.Explicit)]
     struct INPUT { [FieldOffset(0)] public uint type; [FieldOffset(8)] public MOUSEINPUT mi; [FieldOffset(8)] public KEYBDINPUT ki; }
 
@@ -46,23 +46,23 @@ class AutoEnter : Form
 
     static HookProc procRef;
     IntPtr hook;
-    NotifyIcon ikona;
-    Timer timerEnter = new Timer();
-    bool wlaczony = true;
+    NotifyIcon trayIcon;
+    Timer enterTimer = new Timer();
+    bool enabled = true;
     bool log = File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "log.on"));
     string logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "auto-enter.log");
 
-    // stan
-    long rctrlOd = 0;          // kiedy wciśnięto prawy Ctrl (0 = nie trzymany)
-    bool rctrlSam = false;     // czy w trakcie trzymania nie było innych klawiszy
-    long uzbrojonyDo = 0;      // do kiedy czekamy na wklejenie
-    bool vWstrzykniete = false;
-    volatile int pokolenie = 0; // zmienia się przy każdym uzbrojeniu/rozbrojeniu
-    volatile string bazowy = null; // tekst pola w chwili wciśnięcia prawego Ctrl
-    IntPtr oknoDyktowania = IntPtr.Zero; // okno na wierzchu w chwili puszczenia prawego Ctrl
+    // state
+    long rctrlSince = 0;           // when Right Ctrl went down (0 = not held)
+    bool rctrlAlone = false;       // no other keys pressed while Right Ctrl was held
+    long armedUntil = 0;           // until when we wait for the text
+    bool injectedV = false;
+    volatile int generation = 0;   // bumped on every arm/disarm
+    volatile string baseline = null; // field text at the moment Right Ctrl was pressed
+    IntPtr dictationWindow = IntPtr.Zero; // foreground window when Right Ctrl was released
 
-    // --- UI Automation: odczyt tekstu pola z fokusem (Claude wstawia tekst bez Ctrl+V i bez schowka) ---
-    static string TekstPola()
+    // --- UI Automation: read the focused field's text (Claude inserts text without Ctrl+V or the clipboard) ---
+    static string FieldText()
     {
         try
         {
@@ -78,41 +78,41 @@ class AutoEnter : Form
         return null;
     }
 
-    void CzytajBazowy()
+    void ReadBaseline()
     {
-        new System.Threading.Thread(() => { bazowy = TekstPola(); Log("bazowy: " + Skrot(bazowy)); }) { IsBackground = true }.Start();
+        new System.Threading.Thread(() => { baseline = FieldText(); Log("baseline: " + Short(baseline)); }) { IsBackground = true }.Start();
     }
 
-    void ObserwujPole(int moje)
+    void WatchField(int mine)
     {
         new System.Threading.Thread(() =>
         {
-            string ostatni = null; long ostatniaZmiana = 0;
-            while (pokolenie == moje && Teraz() <= uzbrojonyDo)
+            string last = null; long lastChange = 0;
+            while (generation == mine && Now() <= armedUntil)
             {
-                string t = TekstPola();
-                if (t != null && bazowy != null && t != bazowy && t.Trim().Length > 0)
+                string t = FieldText();
+                if (t != null && baseline != null && t != baseline && t.Trim().Length > 0)
                 {
-                    if (t != ostatni) { ostatni = t; ostatniaZmiana = Teraz(); }
-                    else if (Teraz() - ostatniaZmiana >= 250) // tekst stabilny -> wysyłamy
+                    if (t != last) { last = t; lastChange = Now(); }
+                    else if (Now() - lastChange >= 250) // text is stable -> send
                     {
-                        Log("pole zmienione: " + Skrot(ostatni));
-                        // Enter, a jeśli pole nadal ma ten tekst (Claude zignorował), ponów do 4 razy
-                        for (int proba = 1; proba <= 4 && pokolenie == moje; proba++)
+                        Log("field changed: " + Short(last));
+                        // Press Enter; if the field still holds the text (app ignored it), retry up to 4 times
+                        for (int attempt = 1; attempt <= 4 && generation == mine; attempt++)
                         {
-                            Invoke((Action)(() => { Log("Enter, próba " + proba); WyslijEnter(); }));
-                            long koniec = Teraz() + 350;
-                            bool wyslane = false;
-                            while (Teraz() < koniec)
+                            Invoke((Action)(() => { Log("Enter, attempt " + attempt); SendEnter(); }));
+                            long until = Now() + 350;
+                            bool sent = false;
+                            while (Now() < until)
                             {
                                 System.Threading.Thread.Sleep(40);
-                                string po = TekstPola();
-                                if (po == null || po != ostatni) { wyslane = true; break; }
+                                string after = FieldText();
+                                if (after == null || after != last) { sent = true; break; }
                             }
-                            if (wyslane) { Log("pole wyczyszczone, gotowe"); break; }
-                            if (proba == 4) { Log("Enter zignorowany 4 razy – przyciski w pobliżu pola:"); LogujPrzyciski(); }
+                            if (sent) { Log("field cleared, done"); break; }
+                            if (attempt == 4) { Log("Enter ignored 4 times - buttons near the field:"); LogButtons(); }
                         }
-                        if (pokolenie == moje) { uzbrojonyDo = 0; pokolenie++; }
+                        if (generation == mine) { armedUntil = 0; generation++; }
                         return;
                     }
                 }
@@ -121,40 +121,40 @@ class AutoEnter : Form
         }) { IsBackground = true }.Start();
     }
 
-    // Diagnostyka: gdyby aplikacja ignorowała Enter, wypisz przyciski wokół pola (kandydaci na "Wyślij")
-    void LogujPrzyciski()
+    // Diagnostics: if the app ignores Enter, list buttons around the field (candidates for "Send")
+    void LogButtons()
     {
         try
         {
             var e = System.Windows.Automation.AutomationElement.FocusedElement;
-            var w = System.Windows.Automation.TreeWalker.ControlViewWalker;
-            var war = new System.Windows.Automation.PropertyCondition(
+            var walker = System.Windows.Automation.TreeWalker.ControlViewWalker;
+            var cond = new System.Windows.Automation.PropertyCondition(
                 System.Windows.Automation.AutomationElement.ControlTypeProperty, System.Windows.Automation.ControlType.Button);
             for (int i = 0; i < 6 && e != null; i++)
             {
-                e = w.GetParent(e);
+                e = walker.GetParent(e);
                 if (e == null) break;
-                var b = e.FindAll(System.Windows.Automation.TreeScope.Descendants, war);
-                if (b.Count < 3) continue;
-                foreach (System.Windows.Automation.AutomationElement x in b)
-                    Log("  przycisk [" + x.Current.Name + "] id=[" + x.Current.AutomationId + "] aktywny=" + x.Current.IsEnabled);
+                var buttons = e.FindAll(System.Windows.Automation.TreeScope.Descendants, cond);
+                if (buttons.Count < 3) continue;
+                foreach (System.Windows.Automation.AutomationElement b in buttons)
+                    Log("  button [" + b.Current.Name + "] id=[" + b.Current.AutomationId + "] enabled=" + b.Current.IsEnabled);
                 break;
             }
         }
-        catch (Exception ex) { Log("  błąd odczytu przycisków: " + ex.Message); }
+        catch (Exception ex) { Log("  error reading buttons: " + ex.Message); }
     }
 
-    static string Skrot(string s) { if (s == null) return "null"; s = s.Replace("\n", "⏎"); return s.Length > 40 ? s.Substring(0, 40) + "…(" + s.Length + ")" : s; }
+    static string Short(string s) { if (s == null) return "null"; s = s.Replace("\n", "⏎"); return s.Length > 40 ? s.Substring(0, 40) + "…(" + s.Length + ")" : s; }
 
-    static long Teraz() { return Environment.TickCount & 0x7FFFFFFF; }
+    static long Now() { return Environment.TickCount & 0x7FFFFFFF; }
 
     [STAThread]
     static void Main()
     {
-        bool nowy;
-        using (var m = new System.Threading.Mutex(true, "AutoEnter_ClaudeDyktowanie", out nowy))
+        bool isNew;
+        using (var m = new System.Threading.Mutex(true, "AutoEnter_ClaudeDictation", out isNew))
         {
-            if (!nowy) return;
+            if (!isNew) return;
             Application.EnableVisualStyles();
             Application.Run(new AutoEnter());
         }
@@ -168,18 +168,18 @@ class AutoEnter : Form
         Opacity = 0;
 
         var menu = new ContextMenuStrip();
-        var pWl = new ToolStripMenuItem("Włączony") { Checked = true, CheckOnClick = true };
-        pWl.CheckedChanged += (s, e) => { wlaczony = pWl.Checked; OdswiezIkone(); };
-        menu.Items.Add(pWl);
-        menu.Items.Add("Zamknij", null, (s, e) => { ikona.Visible = false; Application.Exit(); });
-        ikona = new NotifyIcon { ContextMenuStrip = menu, Visible = true };
-        ikona.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) pWl.Checked = !pWl.Checked; };
-        OdswiezIkone();
+        var itemEnabled = new ToolStripMenuItem("Enabled") { Checked = true, CheckOnClick = true };
+        itemEnabled.CheckedChanged += (s, e) => { enabled = itemEnabled.Checked; UpdateIcon(); };
+        menu.Items.Add(itemEnabled);
+        menu.Items.Add("Exit", null, (s, e) => { trayIcon.Visible = false; Application.Exit(); });
+        trayIcon = new NotifyIcon { ContextMenuStrip = menu, Visible = true };
+        trayIcon.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) itemEnabled.Checked = !itemEnabled.Checked; };
+        UpdateIcon();
 
-        timerEnter.Interval = PO_WKLEJENIU;
-        timerEnter.Tick += (s, e) => { timerEnter.Stop(); WyslijEnter(); };
+        enterTimer.Interval = AFTER_PASTE;
+        enterTimer.Tick += (s, e) => { enterTimer.Stop(); SendEnter(); };
 
-        procRef = HookProc_;
+        procRef = HookCallback;
         hook = SetWindowsHookEx(WH_KEYBOARD_LL, procRef, GetModuleHandle(null), 0);
         Log("start, hook=" + hook);
     }
@@ -188,130 +188,129 @@ class AutoEnter : Form
     {
         base.OnLoad(e);
         Visible = false;
-        if (log) AddClipboardFormatListener(Handle); // tylko diagnostyka
+        if (log) AddClipboardFormatListener(Handle); // diagnostics only
     }
 
     protected override void WndProc(ref Message m)
     {
-        if (m.Msg == WM_CLIPBOARDUPDATE) Log("schowek zmieniony" + (Uzbrojony() ? " (uzbrojony)" : ""));
+        if (m.Msg == WM_CLIPBOARDUPDATE) Log("clipboard changed" + (IsArmed() ? " (armed)" : ""));
         base.WndProc(ref m);
     }
 
-    void OdswiezIkone()
+    void UpdateIcon()
     {
         var bmp = new Bitmap(16, 16);
         using (var g = Graphics.FromImage(bmp))
         {
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             g.Clear(Color.Transparent);
-            var kolor = wlaczony ? Color.FromArgb(46, 160, 67) : Color.Gray;
-            using (var p = new Pen(kolor, 2.4f))
+            var color = enabled ? Color.FromArgb(46, 160, 67) : Color.Gray;
+            using (var p = new Pen(color, 2.4f))
             {
-                // strzałka Enter ↵
+                // Enter arrow ↵
                 g.DrawLine(p, 13, 2, 13, 10);
                 g.DrawLine(p, 13, 10, 3, 10);
                 g.DrawLine(p, 3, 10, 7, 6);
                 g.DrawLine(p, 3, 10, 7, 14);
             }
         }
-        var stara = ikona.Icon;
-        ikona.Icon = Icon.FromHandle(bmp.GetHicon());
-        ikona.Text = "AutoEnter: " + (wlaczony ? "włączony" : "wyłączony") + " (klik = przełącz)";
+        trayIcon.Icon = Icon.FromHandle(bmp.GetHicon());
+        trayIcon.Text = "AutoEnter: " + (enabled ? "on" : "off") + " (click to toggle)";
     }
 
-    bool Uzbrojony() { return uzbrojonyDo != 0 && Teraz() <= uzbrojonyDo; }
+    bool IsArmed() { return armedUntil != 0 && Now() <= armedUntil; }
 
-    IntPtr HookProc_(int code, IntPtr w, IntPtr l)
+    IntPtr HookCallback(int code, IntPtr w, IntPtr l)
     {
         if (code >= 0)
         {
             var k = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(l, typeof(KBDLLHOOKSTRUCT));
-            if (k.dwExtraInfo != MOJ_ZNACZNIK)
+            if (k.dwExtraInfo != OUR_MARKER)
             {
                 bool down = (int)w == WM_KEYDOWN || (int)w == WM_SYSKEYDOWN;
                 bool up = (int)w == WM_KEYUP || (int)w == WM_SYSKEYUP;
-                bool wstrz = (k.flags & LLKHF_INJECTED) != 0;
-                ObsluzKlawisz((int)k.vkCode, down, up, wstrz);
+                bool injected = (k.flags & LLKHF_INJECTED) != 0;
+                HandleKey((int)k.vkCode, down, up, injected);
             }
         }
         return CallNextHookEx(hook, code, w, l);
     }
 
-    void ObsluzKlawisz(int vk, bool down, bool up, bool wstrz)
+    void HandleKey(int vk, bool down, bool up, bool injected)
     {
-        if (log && (Uzbrojony() || rctrlOd != 0 || wstrz))
-            Log((down ? "dn " : "up ") + vk.ToString("X2") + (wstrz ? " inj" : ""));
+        if (log && (IsArmed() || rctrlSince != 0 || injected))
+            Log((down ? "dn " : "up ") + vk.ToString("X2") + (injected ? " inj" : ""));
 
-        if (!wstrz)
+        if (!injected)
         {
             if (vk == VK_RCONTROL)
             {
-                if (down && rctrlOd == 0) { rctrlOd = Teraz(); rctrlSam = true; uzbrojonyDo = 0; pokolenie++; bazowy = null; if (wlaczony) CzytajBazowy(); }
-                else if (up && rctrlOd != 0)
+                if (down && rctrlSince == 0) { rctrlSince = Now(); rctrlAlone = true; armedUntil = 0; generation++; baseline = null; if (enabled) ReadBaseline(); }
+                else if (up && rctrlSince != 0)
                 {
-                    long trzymal = Teraz() - rctrlOd;
-                    rctrlOd = 0;
-                    if (wlaczony && rctrlSam && trzymal >= MIN_HOLD)
+                    long held = Now() - rctrlSince;
+                    rctrlSince = 0;
+                    if (enabled && rctrlAlone && held >= MIN_HOLD)
                     {
-                        uzbrojonyDo = Teraz() + OKNO;
-                        oknoDyktowania = GetForegroundWindow();
-                        vWstrzykniete = false;
-                        pokolenie++;
-                        ObserwujPole(pokolenie);
-                        Log("uzbrojony po " + trzymal + " ms");
+                        armedUntil = Now() + ARM_WINDOW;
+                        dictationWindow = GetForegroundWindow();
+                        injectedV = false;
+                        generation++;
+                        WatchField(generation);
+                        Log("armed after " + held + " ms");
                     }
                 }
                 return;
             }
             if (down)
             {
-                if (rctrlOd != 0) rctrlSam = false; // prawy Ctrl + inny klawisz = zwykły skrót
-                if (Uzbrojony())
+                if (rctrlSince != 0) rctrlAlone = false; // Right Ctrl + another key = a normal shortcut
+                if (IsArmed())
                 {
-                    // Ty coś naciskasz: Esc anuluje, każdy inny klawisz też (piszesz sam -> nie wysyłamy)
-                    uzbrojonyDo = 0; pokolenie++; timerEnter.Stop();
-                    Log("rozbrojony przez klawisz " + vk.ToString("X2"));
+                    // The user pressed something (Esc or any other key): cancel, don't send
+                    armedUntil = 0; generation++; enterTimer.Stop();
+                    Log("disarmed by key " + vk.ToString("X2"));
                 }
             }
             return;
         }
 
-        // klawisze wstrzyknięte (od programu do dyktowania)
-        if (!Uzbrojony()) return;
-        if (vk == VK_V && down && CtrlWcisniety()) vWstrzykniete = true;
-        if (vk == VK_V && up && vWstrzykniete)
+        // injected keys (from the dictation tool)
+        if (!IsArmed()) return;
+        if (vk == VK_V && down && CtrlDown()) injectedV = true;
+        if (vk == VK_V && up && injectedV)
         {
-            uzbrojonyDo = 0; vWstrzykniete = false; pokolenie++;
-            Log("wklejenie wykryte -> Enter za " + PO_WKLEJENIU + " ms");
-            timerEnter.Stop(); timerEnter.Start();
+            armedUntil = 0; injectedV = false; generation++;
+            Log("paste detected -> Enter in " + AFTER_PASTE + " ms");
+            enterTimer.Stop(); enterTimer.Start();
         }
     }
 
-    static bool CtrlWcisniety()
+    static bool CtrlDown()
     {
         return (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0
             || (GetAsyncKeyState(VK_LCONTROL) & 0x8000) != 0
             || (GetAsyncKeyState(VK_RCONTROL) & 0x8000) != 0;
     }
 
-    void WyslijEnter()
+    void SendEnter()
     {
-        if (!wlaczony) return;
-        if (CtrlWcisniety()) { timerEnter.Start(); return; } // poczekaj aż Ctrl puszczony, żeby nie było Ctrl+Enter
-        // nie wciskaj Entera w innym oknie niż to, w którym dyktowano
-        if (oknoDyktowania != IntPtr.Zero && GetForegroundWindow() != oknoDyktowania) { Log("inne okno na wierzchu – Enter pominięty"); return; }
-        ushort skan = (ushort)MapVirtualKey(VK_RETURN, 0); // 0x1C – Chromium bierze z tego KeyboardEvent.code
+        if (!enabled) return;
+        if (CtrlDown()) { enterTimer.Start(); return; } // wait until Ctrl is released, so it's not Ctrl+Enter
+        // never press Enter in a different window than the one where the dictation happened
+        if (dictationWindow != IntPtr.Zero && GetForegroundWindow() != dictationWindow) { Log("different window in front - Enter skipped"); return; }
+        ushort scan = (ushort)MapVirtualKey(VK_RETURN, 0); // 0x1C - Chromium derives KeyboardEvent.code from it
         var inp = new INPUT[2];
-        inp[0].type = 1; inp[0].ki = new KEYBDINPUT { wVk = VK_RETURN, wScan = skan, dwExtraInfo = MOJ_ZNACZNIK };
-        inp[1].type = 1; inp[1].ki = new KEYBDINPUT { wVk = VK_RETURN, wScan = skan, dwFlags = 2, dwExtraInfo = MOJ_ZNACZNIK };
-        int rozmiar = Marshal.SizeOf(typeof(INPUT));
-        uint ile = SendInput(2, inp, rozmiar);
-        int blad = Marshal.GetLastWin32Error();
-        if (ile == 2) Log("Enter wysłany do " + NazwaOkna());
-        else Log("SendInput NIE zadziałał: zwrócił " + ile + "/2, błąd " + blad + ", rozmiar INPUT " + rozmiar);
+        inp[0].type = 1; inp[0].ki = new KEYBDINPUT { wVk = VK_RETURN, wScan = scan, dwExtraInfo = OUR_MARKER };
+        inp[1].type = 1; inp[1].ki = new KEYBDINPUT { wVk = VK_RETURN, wScan = scan, dwFlags = 2, dwExtraInfo = OUR_MARKER };
+        int size = Marshal.SizeOf(typeof(INPUT));
+        uint count = SendInput(2, inp, size);
+        int err = Marshal.GetLastWin32Error();
+        if (count == 2) Log("Enter sent to " + ForegroundProcessName());
+        else Log("SendInput FAILED: returned " + count + "/2, error " + err + ", INPUT size " + size);
     }
 
-    static string NazwaOkna()
+    static string ForegroundProcessName()
     {
         try { uint pid; GetWindowThreadProcessId(GetForegroundWindow(), out pid); return Process.GetProcessById((int)pid).ProcessName; }
         catch { return "?"; }

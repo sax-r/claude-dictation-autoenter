@@ -23,7 +23,7 @@ Honestly, Claude's dictation is accurate enough that you usually don't need to c
 ## Cancel / turn off
 
 - **Press any key** after releasing Right Ctrl and before the text appears, and no Enter is sent.
-- **Left-click the tray icon** to toggle on/off (grey = off). Right-click → *Zamknij* (Close) to quit.
+- **Left-click the tray icon** to toggle on/off (grey = off). Right-click → *Exit* to quit.
 - If you switch to another window in the meantime, no Enter is sent.
 
 ## Build from source
@@ -31,7 +31,7 @@ Honestly, Claude's dictation is accurate enough that you usually don't need to c
 No Visual Studio needed; it uses the C# compiler that ships with Windows:
 
 ```
-kompiluj.cmd
+build.cmd
 ```
 
 This produces `AutoEnter.exe` next to the source. The whole program is one file, [`AutoEnter.cs`](AutoEnter.cs), so feel free to read it before running it.
@@ -41,7 +41,6 @@ This produces `AutoEnter.exe` next to the source. The whole program is one file,
 - **Antivirus / SmartScreen:** the app uses a low-level keyboard hook (to see Right Ctrl), and the exe is unsigned. Windows may warn about it. If you prefer, build it from source.
 - **Privacy:** nothing is sent anywhere and nothing is stored. Optional debug logging (create an empty file `log.on` next to the exe) writes key events and the first 40 characters of the field to `auto-enter.log`. Leave it off unless you're debugging.
 - **Depends on a beta feature:** if Anthropic changes how dictation inserts text, or adds auto-send itself, this may stop working or become unnecessary.
-- The tray menu and code comments are in Polish.
 
 ---
 
